@@ -1,0 +1,44 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 423dc1c..00737b1 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1135,6 +1135,39 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+     * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
+     * second CPU view of the same memory. */
+    const off_t offset = container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
++
++   /* A caller-chosen address (VK_EXT_map_memory_placed, which PanVK asks for by passing MAP_FIXED
++    * plus host_addr) cannot go through mmap: kbase's get_unmapped_area rejects MAP_FIXED and
++    * address hints outright -- "err on fixed address" -- and the kernel always picks, so the call
++    * comes back MAP_FAILED and vkMapMemory2 reports VK_ERROR_MEMORY_MAP_FAILED (-5).
++    *
++    * It can be reached afterwards. mremap(MREMAP_FIXED) does not go through get_unmapped_area:
++    * it moves an existing mapping, pages and vm_ops intact, to exactly the address asked for.
++    * Measured on MT6989 / Immortalis-G720 MC12 (kbase UAPI 1.21): mmap lands at 0x74cd000000,
++    * mremap moves it to the requested 0x74cce00000, and a word written before the move reads back
++    * unchanged at the new address. So map where the kernel likes, then move it where the caller
++    * asked. This is what makes placed maps work on kbase at all.
++    *
++    * The GPU VA stays where the kernel put it -- a SAME_VA region's GPU address is fixed at
++    * allocation and cannot be moved -- which is fine for our one caller: PanVK's own buffers get
++    * their device address from vkGetBufferDeviceAddress, and the host translates guest addresses
++    * to that (vka_mem's guest->bda table), so CPU and GPU addresses are never assumed equal. */
++   if (host_addr != NULL && (flags & MAP_FIXED)) {
++      void *mapped = os_mmap(NULL, bo->size, prot, flags & ~MAP_FIXED, bo->dev->fd, offset);
++      if (mapped == MAP_FAILED)
++         return MAP_FAILED;
++
++      void *moved = mremap(mapped, bo->size, bo->size, MREMAP_MAYMOVE | MREMAP_FIXED, host_addr);
++      if (moved == MAP_FAILED || moved != host_addr) {
++         mesa_loge("kbase: mremap to %p failed (err=%d); placed maps unavailable", host_addr,
++                   errno);
++         os_munmap(mapped, bo->size);
++         errno = ENOMEM;
++         return MAP_FAILED;
++      }
++      return moved;
++   }
++
+    return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
+ }
+ 

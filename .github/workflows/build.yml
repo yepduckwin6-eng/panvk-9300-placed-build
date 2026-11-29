@@ -1,0 +1,114 @@
+name: Build PanVK 9300 placed-memory driver
+
+# Everything heavy (Mesa sources, Android NDK, LLVM) comes from the runner image or
+# is cloned here. This repository only carries the workflow, one shell script and
+# a 2.5 KB patch, so a push is a few kilobytes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch to build'
+        required: false
+        default: 'panvk-9300'
+      ndk_version:
+        description: 'NDK directory under $ANDROID_SDK_ROOT/ndk'
+        required: false
+        default: '29.0.14206865'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'build-driver.sh'
+      - 'patches/**'
+      - 'TRIGGER'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout build scaffolding
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential bison flex cmake pkg-config ninja-build \
+            glslang-tools zip unzip curl git \
+            python3-venv python3-pip \
+            llvm-18-dev libclang-18-dev clang-18 \
+            libclc-18-dev libllvmspirvlib-18-dev
+          # Mesa 27 requires meson >= 1.7; ubuntu-24.04 ships 1.3.2.
+          python3 -m venv /opt/meson-venv
+          /opt/meson-venv/bin/pip install -q 'meson>=1.7,<1.9' ninja mako packaging pyyaml
+          echo /opt/meson-venv/bin >> "$GITHUB_PATH"
+          # Mesa's meson looks for unversioned llvm-config / clang.
+          sudo ln -sf /usr/bin/llvm-config-18 /usr/local/bin/llvm-config
+          sudo ln -sf /usr/bin/clang-18        /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18      /usr/local/bin/clang++
+
+      - name: Print tool versions
+        run: |
+          set -eux
+          export PATH=/opt/meson-venv/bin:$PATH
+          meson --version
+          llvm-config --version
+          clang --version | head -1
+          glslangValidator --version | head -2
+          ls "$ANDROID_SDK_ROOT/ndk"
+          NDKDIR="$ANDROID_SDK_ROOT/ndk/${{ inputs.ndk_version || '29.0.14206865' }}"
+          "$NDKDIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang" --version | head -1
+
+      - name: Clone, patch and build
+        run: |
+          set -euxo pipefail
+          export PATH=/opt/meson-venv/bin:$PATH
+          export NDK="$ANDROID_SDK_ROOT/ndk/${{ inputs.ndk_version || '29.0.14206865' }}"
+          export MESA_REF="${{ inputs.mesa_ref || 'panvk-9300' }}"
+          bash ./build-driver.sh 2>&1 | tee build-driver.log
+
+      - name: Upload driver zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanVK-9300-placed
+          path: PanVK-9300-placed.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-driver.log
+            build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      # A release makes the zip and the logs publicly downloadable without a
+      # token, and unlike artifacts it never expires.
+      - name: Publish driver and logs as a release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          FILES=""
+          for f in PanVK-9300-placed.zip build-driver.log build.log; do
+            [ -f "$f" ] && FILES="$FILES $f"
+          done
+          if [ -z "$FILES" ]; then echo "no files to publish"; exit 0; fi
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" $FILES \
+            --title "PanVK 9300 placed build #${{ github.run_number }}" \
+            --notes "Automated cloud build of Mesa 27.0-devel (panvk-9300) with the kbase placed-memory mremap patch. Files: driver zip, workflow log, full meson/ninja log." \
+            || echo "release create failed (non-fatal)"
