@@ -42,8 +42,11 @@ git clone --depth 1 --branch "$MESA_REF" "$MESA_REPO" "$WORK/mesa"
 cd "$WORK/mesa"
 echo "HEAD: $(git rev-parse HEAD)"
 
-echo "==== 2/4 apply placed-memory patch ===="
-git apply --verbose "$HERE/patches/0001-kbase-placed-mmap-mremap.patch"
+echo "==== 2/4 apply patches ===="
+for p in "$HERE"/patches/*.patch; do
+   echo "--- $(basename "$p")"
+   git apply --verbose "$p"
+done
 git diff --stat
 
 echo "==== 3/4 build (KRAID=$KRAID) ===="
@@ -68,11 +71,11 @@ cat > "$STAGE/meta.json" <<'JSON'
 {
   "schemaVersion": 1,
   "name": "PanVK 9300 kbase + placed",
-  "description": "PanVK on the stock Arm kbase kernel for Immortalis-G720 (Dimensity 9300). VK_EXT_map_memory_placed is implemented by mmap() + mremap(MREMAP_FIXED) instead of MAP_FIXED, which kbase's get_unmapped_area rejects. Built from Mesa 27.0.0-devel (HicirTech panvk-9300) for Banana Native.",
+  "description": "PanVK on the stock Arm kbase kernel for Immortalis-G720 (Dimensity 9300). VK_EXT_map_memory_placed is implemented by mmap() + mremap(MREMAP_FIXED) instead of MAP_FIXED, which kbase's get_unmapped_area rejects. Also raises MAX_PUSH_DESCS to 64 and clamps the meta save/restore copy, fixing a SIGSEGV in meta_gfx_end when a pipeline layout declares more than 32 push descriptors. Built from Mesa 27.0.0-devel (HicirTech panvk-9300) for Banana Native.",
   "author": "cloud-build",
-  "packageVersion": 1,
+  "packageVersion": 2,
   "vendor": "Mesa",
-  "driverVersion": "Mesa 27.0-devel + placed-mremap",
+  "driverVersion": "Mesa 27.0-devel + placed-mremap + pushdesc64",
   "minApi": 31,
   "libraryName": "libvulkan_panfrost.so"
 }

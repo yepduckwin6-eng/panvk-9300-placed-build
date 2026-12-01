@@ -1,0 +1,115 @@
+diff --git a/src/panfrost/vulkan/panvk_descriptor_set_layout.h b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+index e59c89e..bcc1309 100644
+--- a/src/panfrost/vulkan/panvk_descriptor_set_layout.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+@@ -22,7 +22,10 @@
+ #define PANVK_DESCRIPTOR_SIZE         32
+ #define MAX_DYNAMIC_UNIFORM_BUFFERS   16
+ #define MAX_DYNAMIC_STORAGE_BUFFERS   8
+-#define MAX_PUSH_DESCS                32
++/* Banana Native pushes pipeline layouts with well over 32 descriptors (a real
++ * OoT scene used 46), which overran the fixed push_set/desc_storage arrays.
++ * Raise the limit; the meta save path also clamps defensively. */
++#define MAX_PUSH_DESCS                64
+ #define MAX_INLINE_UNIFORM_BLOCK_SIZE (1 << 16)
+ #define MAX_DYNAMIC_BUFFERS                                                    \
+    (MAX_DYNAMIC_UNIFORM_BUFFERS + MAX_DYNAMIC_STORAGE_BUFFERS)
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index 2a4bd4e..2fa74e1 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -490,7 +490,10 @@ push_desc_set_write(struct panvk_cmd_buffer *cmd,
+       return;
+ 
+    push_set->layout = set_layout;
+-   push_set->desc_count = set_layout->desc_count;
++   /* A push-descriptor layout may declare more descriptors than the driver
++    * advertises; push_set->descs[] and the meta save context are both sized by
++    * MAX_PUSH_DESCS, so clamp here to keep downstream copies in bounds. */
++   push_set->desc_count = MIN2(set_layout->desc_count, MAX_PUSH_DESCS);
+ 
+    for (uint32_t i = 0; i < info->descriptorWriteCount; i++)
+       panvk_per_arch(descriptor_set_write)(push_set,
+@@ -543,7 +546,10 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
+       return;
+ 
+    push_set->layout = set_layout;
+-   push_set->desc_count = set_layout->desc_count;
++   /* A push-descriptor layout may declare more descriptors than the driver
++    * advertises; push_set->descs[] and the meta save context are both sized by
++    * MAX_PUSH_DESCS, so clamp here to keep downstream copies in bounds. */
++   push_set->desc_count = MIN2(set_layout->desc_count, MAX_PUSH_DESCS);
+ 
+    panvk_per_arch(descriptor_set_write_template)(
+       push_set, template, pPushDescriptorSetWithTemplateInfo->pData, true);
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index f1985d3..5e6b786 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -87,12 +87,17 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
+ 
+    save_ctx->set0 = set0;
+    if (push_set0 && push_set0 == set0) {
+-      save_ctx->push_set0.desc_count = push_set0->desc_count;
++      /* desc_storage is a fixed MAX_PUSH_DESCS array, but a pipeline layout can
++       * declare more descriptors than maxPushDescriptors.  Clamp, otherwise the
++       * copy overruns the array and stamps garbage over desc_count, which the
++       * matching meta_compute_end() then uses as a memcpy length. */
++      const uint32_t n = MIN2(push_set0->desc_count, MAX_PUSH_DESCS);
++      save_ctx->push_set0.desc_count = n;
+       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
+       save_ctx->push_set0.dirty =
+          BITSET_TEST(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
+       memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
+-             push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
++             n * PANVK_DESCRIPTOR_SIZE);
+    }
+ 
+    save_ctx->push_constants = cmdbuf->state.push_constants;
+@@ -127,10 +132,11 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
+ 
+    cmdbuf->state.compute.desc_state.sets[0] = save_ctx->set0;
+    if (save_ctx->push_set0.desc_count) {
++      const uint32_t n = MIN2(save_ctx->push_set0.desc_count, MAX_PUSH_DESCS);
+       memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
+-             save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
++             n * PANVK_DESCRIPTOR_SIZE);
+       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
+-      push_set0->desc_count = save_ctx->push_set0.desc_count;
++      push_set0->desc_count = n;
+ 
+       if (save_ctx->push_set0.dirty)
+          BITSET_SET(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
+@@ -162,12 +168,16 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
+ 
+    save_ctx->set0 = set0;
+    if (push_set0 && push_set0 == set0) {
+-      save_ctx->push_set0.desc_count = push_set0->desc_count;
++      /* See meta_compute_start(): clamp to the stack array size.  Without this,
++       * a 46-descriptor Banana Native scene overran desc_storage and corrupted
++       * desc_count, making meta_gfx_end() read ~1 GB off the stack. */
++      const uint32_t n = MIN2(push_set0->desc_count, MAX_PUSH_DESCS);
++      save_ctx->push_set0.desc_count = n;
+       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
+       save_ctx->push_set0.dirty =
+          BITSET_TEST(cmdbuf->state.gfx.desc_state.dirty_push_sets, 0);
+       memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
+-             push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
++             n * PANVK_DESCRIPTOR_SIZE);
+    }
+ 
+    save_ctx->push_constants = cmdbuf->state.push_constants;
+@@ -222,10 +232,11 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+ 
+    cmdbuf->state.gfx.desc_state.sets[0] = save_ctx->set0;
+    if (save_ctx->push_set0.desc_count) {
++      const uint32_t n = MIN2(save_ctx->push_set0.desc_count, MAX_PUSH_DESCS);
+       memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
+-             save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
++             n * PANVK_DESCRIPTOR_SIZE);
+       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
+-      push_set0->desc_count = save_ctx->push_set0.desc_count;
++      push_set0->desc_count = n;
+ 
+       if (save_ctx->push_set0.dirty)
+          BITSET_SET(cmdbuf->state.gfx.desc_state.dirty_push_sets, 0);
